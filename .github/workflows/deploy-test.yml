@@ -14,76 +14,75 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Create .env from GitHub Secrets
-        shell: bash
+        shell: cmd
         run: |
-          cat > .env << EOF
-          DB_HOST=${{ secrets.DB_HOST }}
-          DB_PORT=${{ secrets.DB_PORT }}
-          DB_NAME=${{ secrets.DB_NAME }}
-          DB_USER=${{ secrets.DB_USER }}
-          DB_PASSWORD=${{ secrets.DB_PASSWORD }}
-          APP_PORT=${{ secrets.APP_PORT }}
-          EOF
-          echo ".env file generated from secrets"
+          (
+            echo DB_HOST=${{ secrets.DB_HOST }}
+            echo DB_PORT=${{ secrets.DB_PORT }}
+            echo DB_NAME=${{ secrets.DB_NAME }}
+            echo DB_USER=${{ secrets.DB_USER }}
+            echo DB_PASSWORD=${{ secrets.DB_PASSWORD }}
+            echo APP_PORT=${{ secrets.APP_PORT }}
+          ) > .env
+          echo .env file generated from secrets
 
       - name: Start stack with Docker Compose
-        shell: bash
+        shell: cmd
         run: |
           docker compose up -d --build
 
       - name: Wait for services and verify running containers
-        shell: bash
+        shell: cmd
         run: |
-          for i in $(seq 1 20); do
-            if docker compose ps | grep -q "Up"; then
-              break
-            fi
-            sleep 2
-          done
+          timeout /t 10 /nobreak >nul
           docker compose ps
-          docker compose ps | grep -q "Up"
+          docker compose ps | findstr /i "Up running"
 
       - name: Run application and database tests
-        shell: bash
+        shell: powershell -ExecutionPolicy Bypass -Command "{0}"
         run: |
-          APP_PORT_VAL="${{ secrets.APP_PORT }}"
-          APP_PORT_VAL="${APP_PORT_VAL:-8080}"
+          $port = if ("${{ secrets.APP_PORT }}" -ne "") { "${{ secrets.APP_PORT }}" } else { "8080" }
 
-          # 1. Проверяем работу веб-приложения и API
-          curl -fsS "http://localhost:${APP_PORT_VAL}/" > /dev/null
-          API_JSON=$(curl -fsS "http://localhost:${APP_PORT_VAL}/api/items")
-          echo "API /api/items response: $API_JSON"
+          # 1. Проверяем доступность веб-приложения и API
+          Invoke-WebRequest -Uri "http://localhost:$port/" -UseBasicParsing | Out-Null
+          $apiResponse = Invoke-RestMethod -Uri "http://localhost:$port/api/items"
+          $apiCount = @($apiResponse).Count
+          Write-Host "API items count: $apiCount"
 
           # 2. Сравниваем количество записей в БД с ответом веб-API
-          DB_COUNT=$(docker compose exec -T db psql -U "${{ secrets.DB_USER }}" -d "${{ secrets.DB_NAME }}" -t -A -c "SELECT COUNT(*) FROM items;")
-          API_COUNT=$(echo "$API_JSON" | grep -o '"id"' | wc -l | tr -d ' ')
+          $dbCountRaw = docker compose exec -T db psql -U "${{ secrets.DB_USER }}" -d "${{ secrets.DB_NAME }}" -t -A -c "SELECT COUNT(*) FROM items;"
+          $dbCount = [int]($dbCountRaw.Trim())
+          Write-Host "DB items count: $dbCount"
 
-          echo "DB items count: $DB_COUNT"
-          echo "API items count: $API_COUNT"
-
-          test "$DB_COUNT" -gt 0
-          test "$DB_COUNT" = "$API_COUNT"
+          if ($dbCount -le 0) {
+            throw "Database items count is 0"
+          }
+          if ($dbCount -ne $apiCount) {
+            throw "Mismatch between DB count ($dbCount) and API count ($apiCount)"
+          }
 
       - name: Create test report
         if: always()
-        shell: bash
+        shell: powershell -ExecutionPolicy Bypass -Command "{0}"
         run: |
-          cat > test-report.md << EOF
+          $utcDate = (Get-Date).ToUniversalTime().ToString("yyyy-MM-dd HH:mm:ss UTC")
+          @"
           # Deployment & Test Report
-          - Date: $(date -u +"%Y-%m-%d %H:%M:%S UTC")
+          - Date: $utcDate
           - Runner: self-hosted
           - App URL: http://localhost:${{ secrets.APP_PORT }}
           - Database: ${{ secrets.DB_NAME }}
           - Status: finished
-          EOF
+          "@ | Out-File -FilePath test-report.md -Encoding utf8
 
       - name: Collect Docker logs and state
         if: always()
-        shell: bash
+        shell: cmd
         run: |
-          docker compose logs > deployment-logs.txt 2>&1 || true
-          docker compose ps > docker-ps.txt 2>&1 || true
-          docker images > docker-images.txt 2>&1 || true
+          docker compose logs > deployment-logs.txt 2>&1
+          docker compose ps > docker-ps.txt 2>&1
+          docker images > docker-images.txt 2>&1
+          exit /b 0
 
       - name: Upload artifacts
         if: always()
