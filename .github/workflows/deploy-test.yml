@@ -96,6 +96,3 @@ jobs:
             docker-ps.txt
             docker-images.txt
           retention-days: 14
-```[cite: 26]
-
-Сохраните этот код в `.github/workflows/deploy-test.yml`, закоммитьте и отправьте на GitHub (`git add .github/workflows/deploy-test.yml`, `git commit`, `git push`)[cite: 26].
