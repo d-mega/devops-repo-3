@@ -33,63 +33,93 @@ jobs:
 
       - name: Backup Legacy MySQL
         if: steps.check_status.outputs.already_migrated == 'false'
+        env:
+          MYSQL_ROOT_PASSWORD: ${{ secrets.DB_MYSQL_ROOT_PASSWORD }}
         run: |
           $ErrorActionPreference = "Stop"
           $backupName = "mattermost_mysql_backup_$($env:GITHUB_RUN_ID).sql"
           $running = docker ps --format "{{.Names}}" | Where-Object { $_ -eq "mattermost-mysql" }
-          if ($running) {
-            Write-Host "Creating timestamped backup of MySQL..."
-            docker exec -e MYSQL_PWD="${{ secrets.DB_MYSQL_ROOT_PASSWORD }}" mattermost-mysql mysqldump -u root mattermost > $backupName
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            Write-Host "Backup successfully saved as $backupName"
-          } else {
+          if (-not $running) {
             Write-Host "Error: Legacy MySQL container is not running!"
             exit 1
           }
+          Write-Host "Creating timestamped backup of MySQL..."
+          docker exec -e MYSQL_PWD="$env:MYSQL_ROOT_PASSWORD" mattermost-mysql mysqldump -u root mattermost > $backupName
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Write-Host "Backup successfully saved as $backupName"
 
       - name: Start Target PostgreSQL
         if: steps.check_status.outputs.already_migrated == 'false'
+        env:
+          DB_POSTGRES_PASSWORD: ${{ secrets.DB_POSTGRES_PASSWORD }}
         run: |
           $ErrorActionPreference = "Stop"
-          docker network create mattermost_network 2>$null
-          docker network connect mattermost_network mattermost-mysql 2>$null
-          $env:DB_POSTGRES_PASSWORD = "${{ secrets.DB_POSTGRES_PASSWORD }}"
+          docker network inspect mattermost_network *> $null
+          if ($LASTEXITCODE -ne 0) {
+            docker network create mattermost_network
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+          $attached = docker network inspect mattermost_network --format "{{range .Containers}}{{.Name}} {{end}}"
+          if ($attached -notmatch "\bmattermost-mysql\b") {
+            docker network connect mattermost_network mattermost-mysql
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
           docker compose -f $env:COMPOSE_FILE up -d mattermost-postgres
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
           Write-Host "Waiting for PostgreSQL to become healthy..."
+          $ready = $false
           for ($i = 1; $i -le 30; $i++) {
-            docker exec mattermost-postgres pg_isready -U postgres -d mattermost 2>$null
+            docker exec mattermost-postgres pg_isready -U postgres -d mattermost *> $null
             if ($LASTEXITCODE -eq 0) {
               Write-Host "PostgreSQL is ready."
+              $ready = $true
               break
             }
             Start-Sleep -Seconds 2
           }
+          if (-not $ready) {
+            Write-Host "Error: PostgreSQL did not become ready in time."
+            exit 1
+          }
 
       - name: Run pgloader (With Schema Drop for Idempotency)
         if: steps.check_status.outputs.already_migrated == 'false'
+        env:
+          MYSQL_ROOT_PASSWORD: ${{ secrets.DB_MYSQL_ROOT_PASSWORD }}
+          DB_POSTGRES_PASSWORD: ${{ secrets.DB_POSTGRES_PASSWORD }}
         run: |
           $ErrorActionPreference = "Stop"
           Write-Host "Migrating schema and data from MySQL to PostgreSQL..."
+          $mysqlUrl = "mysql://root:$($env:MYSQL_ROOT_PASSWORD)@mattermost-mysql/mattermost"
+          $pgUrl = "postgresql://postgres:$($env:DB_POSTGRES_PASSWORD)@mattermost-postgres/mattermost"
           docker run --rm --network=mattermost_network `
             mattermost/mattermost-pgloader:latest `
             pgloader --with "include drop" `
-            "mysql://root:${{ secrets.DB_MYSQL_ROOT_PASSWORD }}@mattermost-mysql/mattermost" `
-            "postgresql://postgres:${{ secrets.DB_POSTGRES_PASSWORD }}@mattermost-postgres/mattermost"
+            $mysqlUrl `
+            $pgUrl
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Mark Migration as Completed
         if: steps.check_status.outputs.already_migrated == 'false'
         run: |
+          $ErrorActionPreference = "Stop"
           $flagFile = "$env:USERPROFILE\.mattermost_migration_completed"
           New-Item -ItemType File -Path $flagFile -Force | Out-Null
 
       - name: Deploy Upgraded Stack
+        env:
+          DB_POSTGRES_PASSWORD: ${{ secrets.DB_POSTGRES_PASSWORD }}
         run: |
           $ErrorActionPreference = "Stop"
           Write-Host "Launching Upgraded Mattermost Stack..."
-          docker rm -f mattermost 2>$null
-          $env:DB_POSTGRES_PASSWORD = "${{ secrets.DB_POSTGRES_PASSWORD }}"
+          $oldMm = docker ps -a --format "{{.Names}}" | Where-Object { $_ -eq "mattermost" }
+          if ($oldMm) {
+            docker rm -f mattermost
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
           docker compose -f $env:COMPOSE_FILE up -d --build --remove-orphans
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Write-Host "Waiting for Mattermost to apply internal database updates..."
@@ -103,7 +133,10 @@ jobs:
               $resp = Invoke-WebRequest -Uri "http://localhost:8065/api/v4/system/ping" -UseBasicParsing -TimeoutSec 5
               if ($resp.StatusCode -eq 200) {
                 Write-Host "Mattermost upgraded successfully and running on Postgres!"
-                docker rm -f mattermost-mysql 2>$null
+                $oldMysql = docker ps -a --format "{{.Names}}" | Where-Object { $_ -eq "mattermost-mysql" }
+                if ($oldMysql) {
+                  docker rm -f mattermost-mysql *> $null
+                }
                 exit 0
               }
             } catch {
