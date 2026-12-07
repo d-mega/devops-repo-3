@@ -106,8 +106,8 @@ jobs:
             $mysqlUrl `
             $pgUrl
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          
-            - name: Move migrated schema to public
+
+      - name: Move migrated schema to public
         if: steps.check_status.outputs.already_migrated == 'false'
         run: |
           $ErrorActionPreference = "Stop"
