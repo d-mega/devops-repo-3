@@ -90,39 +90,74 @@ jobs:
             exit 1
           }
 
-      - name: Run pgloader (include drop = idempotent)
+      - name: Init fresh PostgreSQL schema via Mattermost
+        if: steps.check_status.outputs.already_migrated == 'false'
+        env:
+          DB_POSTGRES_PASSWORD: ${{ secrets.DB_POSTGRES_PASSWORD }}
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          # убрать старый Mattermost (legacy), чтобы не было конфликта имени и порта 8065
+          $oldMm = docker ps -a --format "{{.Names}}" | Where-Object { $_ -eq "mattermost" }
+          if ($oldMm) {
+            docker rm -f mattermost
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+          # пересоздать пустую БД (идемпотентно)
+          docker exec mattermost-postgres psql -U postgres -d postgres -c "DROP DATABASE IF EXISTS mattermost WITH (FORCE);"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          docker exec mattermost-postgres psql -U postgres -d postgres -c "CREATE DATABASE mattermost;"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          # Mattermost 12 сам создаёт свою схему
+          docker compose -f $env:COMPOSE_FILE up -d mattermost
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $ok = $false
+          for ($i = 1; $i -le 40; $i++) {
+            try {
+              $r = Invoke-WebRequest -Uri "http://localhost:8065/api/v4/system/ping" -UseBasicParsing -TimeoutSec 5
+              if ($r.StatusCode -eq 200) { $ok = $true; break }
+            } catch {
+              Start-Sleep -Seconds 3
+            }
+          }
+          if (-not $ok) {
+            docker logs mattermost --tail 50
+            exit 1
+          }
+
+          docker stop mattermost
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run pgloader (data only, truncate = idempotent)
         if: steps.check_status.outputs.already_migrated == 'false'
         env:
           MYSQL_ROOT_PASSWORD: ${{ secrets.DB_MYSQL_ROOT_PASSWORD }}
           DB_POSTGRES_PASSWORD: ${{ secrets.DB_POSTGRES_PASSWORD }}
         run: |
           $ErrorActionPreference = "Stop"
-          Write-Host "Migrating schema and data from MySQL to PostgreSQL..."
-          $mysqlUrl = "mysql://root:$($env:MYSQL_ROOT_PASSWORD)@mattermost-mysql/mattermost"
-          $pgUrl = "postgresql://postgres:$($env:DB_POSTGRES_PASSWORD)@mattermost-postgres/mattermost"
-          docker run --rm --network=mattermost_network `
-            mattermost/mattermost-pgloader:latest `
-            pgloader --with "include drop" `
-            $mysqlUrl `
-            $pgUrl
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      - name: Move migrated schema to public
-        if: steps.check_status.outputs.already_migrated == 'false'
-        run: |
-          $ErrorActionPreference = "Stop"
-          $sql = @'
-          DO $$
-          BEGIN
-            IF EXISTS (SELECT 1 FROM information_schema.schemata WHERE schema_name = 'mattermost') THEN
-              DROP SCHEMA public CASCADE;
-              ALTER SCHEMA mattermost RENAME TO public;
-            END IF;
-          END $$;
-          ALTER DATABASE mattermost SET search_path TO public;
-          '@
-          $sql | docker exec -i mattermost-postgres psql -U postgres -d mattermost -v ON_ERROR_STOP=1
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Write-Host "Migrating data from MySQL to PostgreSQL..."
+          $dir = Join-Path $env:RUNNER_TEMP "pgl"
+          New-Item -ItemType Directory -Path $dir -Force | Out-Null
+          $load = @"
+          LOAD DATABASE
+            FROM mysql://root:$($env:MYSQL_ROOT_PASSWORD)@mattermost-mysql/mattermost
+            INTO postgresql://postgres:$($env:DB_POSTGRES_PASSWORD)@mattermost-postgres/mattermost
+          WITH data only, truncate, create no tables, create no indexes, reset sequences, workers = 4, concurrency = 1
+          SET MySQL PARAMETERS net_read_timeout = '120', net_write_timeout = '120'
+          EXCLUDING TABLE NAMES MATCHING 'db_migrations'
+          ALTER SCHEMA 'mattermost' RENAME TO 'public';
+          "@
+          Set-Content -Path (Join-Path $dir "migration.load") -Value $load -Encoding ascii
+          try {
+            docker run --rm --network=mattermost_network -v "${dir}:/load" `
+              mattermost/mattermost-pgloader:latest pgloader /load/migration.load
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue
+          }
 
       - name: Mark Migration as Completed
         if: steps.check_status.outputs.already_migrated == 'false'
@@ -155,10 +190,6 @@ jobs:
               $resp = Invoke-WebRequest -Uri "http://localhost:8065/api/v4/system/ping" -UseBasicParsing -TimeoutSec 5
               if ($resp.StatusCode -eq 200) {
                 Write-Host "Mattermost upgraded successfully and running on Postgres!"
-                $oldMysql = docker ps -a --format "{{.Names}}" | Where-Object { $_ -eq "mattermost-mysql" }
-                if ($oldMysql) {
-                  docker rm -f mattermost-mysql *> $null
-                }
                 exit 0
               }
             } catch {
