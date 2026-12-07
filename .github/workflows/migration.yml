@@ -8,10 +8,13 @@ on:
 env:
   COMPOSE_FILE: docker-compose.prod.yml
   POSTGRES_PASSWORD: ${{ secrets.DB_POSTGRES_PASSWORD }}
+  PSExecutionPolicyPreference: Bypass
 
 jobs:
   migrate-and-deploy:
     runs-on: self-hosted
+    env:
+      PSExecutionPolicyPreference: Bypass
     defaults:
       run:
         shell: powershell
