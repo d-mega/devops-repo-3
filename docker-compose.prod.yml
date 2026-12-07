@@ -1,23 +1,4 @@
 services:
-  db-postgres:
-    image: postgres:15-alpine
-    container_name: mattermost-postgres
-    environment:
-      POSTGRES_USER: postgres
-      POSTGRES_PASSWORD: ${DB_POSTGRES_PASSWORD}
-      POSTGRES_DB: mattermost
-      TZ: UTC
-    volumes:
-      - postgres_data:/var/lib/postgresql/data
-    networks:
-      - mattermost_network
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres -d mattermost"]
-      interval: 5s
-      timeout: 5s
-      retries: 10
-    restart: unless-stopped
-
   mattermost:
     image: mattermost/mattermost-team-edition:12.0.1
     container_name: mattermost
@@ -34,21 +15,37 @@ services:
     networks:
       - mattermost_network
     depends_on:
-      db-postgres:
+      mattermost-postgres:
         condition: service_healthy
+    restart: unless-stopped
+
+  mattermost-postgres:
+    image: postgres:15-alpine
+    container_name: mattermost-postgres
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${DB_POSTGRES_PASSWORD}
+      POSTGRES_DB: mattermost
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d mattermost"]
+      interval: 3s
+      timeout: 3s
+      retries: 15
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    networks:
+      - mattermost_network
     restart: unless-stopped
 
 networks:
   mattermost_network:
     name: mattermost_network
     driver: bridge
+    external: false
 
 volumes:
   mattermost_data:
+    name: legacy_mattermost_data
     external: true
-    name: mattermost_data
   mattermost_logs:
-    external: true
-    name: mattermost_logs
   postgres_data:
-    name: mattermost_data_pg
