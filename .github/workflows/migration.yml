@@ -7,6 +7,7 @@ on:
 
 env:
   COMPOSE_FILE: docker-compose.prod.yml
+  LEGACY_COMPOSE_FILE: legacy/docker-compose.yml
 
 jobs:
   migrate-and-deploy:
@@ -91,9 +92,24 @@ jobs:
           New-Item -ItemType File -Path $flagPath -Force | Out-Null
           Write-Output "Flag created at $flagPath"
 
-      # 6. Развертывание обновленного продакшн-стека и удаление осиротевших контейнеров
+      # 6. Остановка legacy-стека и развертывание обновленного продакшн-стека
       - name: Deploy Upgraded Stack
         run: |
+          Write-Output "Stopping legacy stack if still running (preserving volumes)..."
+          if (Test-Path "${{ env.LEGACY_COMPOSE_FILE }}") {
+            docker compose -f "${{ env.LEGACY_COMPOSE_FILE }}" down --remove-orphans
+          }
+
+          $allContainers = docker ps -a --format '{{.Names}}'
+          if ($allContainers -contains "mattermost") {
+            Write-Output "Removing existing container named mattermost..."
+            docker rm -f mattermost
+          }
+          if ($allContainers -contains "mattermost-mysql") {
+            Write-Output "Removing legacy container mattermost-mysql..."
+            docker rm -f mattermost-mysql
+          }
+
           Write-Output "Launching Upgraded Mattermost Stack..."
           $env:DB_POSTGRES_PASSWORD = "${{ secrets.DB_POSTGRES_PASSWORD }}"
           docker compose -f "${{ env.COMPOSE_FILE }}" up -d --build --remove-orphans
