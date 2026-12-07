@@ -40,8 +40,8 @@ services:
 
 networks:
   mattermost_network:
-    external: true
     name: mattermost_network
+    driver: bridge
 
 volumes:
   mattermost_data:
