@@ -13,6 +13,8 @@ env:
 jobs:
   build-publish-verify:
     runs-on: [self-hosted, windows]
+    env:
+      PSExecutionPolicyPreference: Bypass
     defaults:
       run:
         shell: powershell
