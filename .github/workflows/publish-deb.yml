@@ -1,1 +1,92 @@
+name: Build & Publish syspulse .deb to Nexus (APT)
 
+on:
+  push:
+    branches: ["release"]
+  workflow_dispatch:
+
+env:
+  GO_VERSION: "1.21"
+  APT_DIST: stable
+  APT_COMPONENT: main
+
+jobs:
+  build-publish-verify:
+    runs-on: [self-hosted, windows]
+    defaults:
+      run:
+        shell: powershell
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      # ── 1. Сборка ────────────────────────────────────────────────
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+
+      - name: Build static Linux binary
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $env:GOOS = "linux"
+          $env:GOARCH = "amd64"
+          $env:CGO_ENABLED = "0"
+          go build -o dist/syspulse .
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          Get-Item dist/syspulse | Format-List Name, Length
+
+      # ── 2. Упаковка (внутри Linux-контейнера) ───────────────────
+      - name: Package as .deb
+        id: pack
+        run: |
+          $m = Select-String -Path main.go -Pattern 'const Version = "([0-9.]+)"'
+          $ver = $m.Matches[0].Groups[1].Value
+          Write-Host "Building package syspulse version $ver"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "pkg_ver=$ver" -Encoding ascii
+
+          docker run --rm -v "${PWD}:/work" -w /work -e VER=$ver ubuntu:22.04 bash ci/package.sh
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "deb_path=dist/syspulse_${ver}_amd64.deb" -Encoding ascii
+
+      # ── 3. Публикация в Nexus ────────────────────────────────────
+      - name: Upload .deb to Nexus (APT deploy)
+        env:
+          NEXUS_HOST: ${{ secrets.NEXUS_HOST }}
+          NEXUS_USER: ${{ secrets.NEXUS_USER }}
+          NEXUS_PASSWORD: ${{ secrets.NEXUS_PASSWORD }}
+          DEB_PATH: ${{ steps.pack.outputs.deb_path }}
+        run: |
+          curl.exe --fail --silent --show-error `
+            --user "${env:NEXUS_USER}:${env:NEXUS_PASSWORD}" `
+            -H "Content-Type: multipart/form-data" `
+            --data-binary "@${env:DEB_PATH}" `
+            "http://${env:NEXUS_HOST}:8081/repository/syspulse/"
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          Write-Host "Package deployed to Nexus APT repository 'syspulse'."
+
+      # ── 4. Верификация в чистом Ubuntu ───────────────────────────
+      - name: Verify install via apt in Ubuntu container
+        env:
+          NEXUS_HOST: ${{ secrets.NEXUS_HOST }}
+        run: |
+          Start-Sleep -Seconds 15
+          docker run --rm `
+            -e NEXUS_HOST `
+            -e APT_DIST=${{ env.APT_DIST }} `
+            -e APT_COMPONENT=${{ env.APT_COMPONENT }} `
+            -v "${PWD}/ci:/ci:ro" `
+            ubuntu:22.04 bash /ci/verify.sh
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          Write-Host "Verification passed."
+
+      # ── 5. Артефакт ──────────────────────────────────────────────
+      - name: Save .deb as artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: syspulse-deb
+          path: dist/*.deb
+          retention-days: 7
